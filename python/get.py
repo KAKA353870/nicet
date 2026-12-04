@@ -16,11 +16,15 @@ requests = load_requests(ROOT_DIR)
 # 否則名單網址可能被自己封鎖，名單就永遠更新不了。
 SESSION = requests.Session()
 SESSION.trust_env = False
+# 使用者原本若需要經過 Proxy 才能上網（公司、學校），由 NicetOS 傳入原本的 Proxy 位址。
+UPSTREAM_PROXY = os.environ.get("NICETOS_UPSTREAM_PROXY", "").strip()
+if UPSTREAM_PROXY:
+    SESSION.proxies = {"http": UPSTREAM_PROXY, "https": UPSTREAM_PROXY}
 
 # 設定要下載的名單（可自行增減）
 LISTS = {
-    "blacklist": "https://raw.githubusercontent.com/ElvisTang0823/NicetOS/main/data/blacklist.json",
-    "whitelist": "https://raw.githubusercontent.com/ElvisTang0823/NicetOS/main/data/whitelist.json",
+    "blacklist": "https://raw.githubusercontent.com/KAKA353870/nicet/main/data/blacklist.json",
+    "whitelist": "https://raw.githubusercontent.com/KAKA353870/nicet/main/data/whitelist.json",
 }
 
 SAVE_DIR = os.environ.get("NICETOS_DATA_DIR", os.path.join(ROOT_DIR, "data"))

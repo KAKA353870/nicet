@@ -34,8 +34,8 @@ const hashCapacity = 142867
 const pythonDecisionTimeout = 6 * time.Minute
 
 var listURLs = map[string]string{
-	"blacklist": "https://raw.githubusercontent.com/ElvisTang0823/NicetOS/main/data/blacklist.json",
-	"whitelist": "https://raw.githubusercontent.com/ElvisTang0823/NicetOS/main/data/whitelist.json",
+	"blacklist": "https://raw.githubusercontent.com/KAKA353870/nicet/main/data/blacklist.json",
+	"whitelist": "https://raw.githubusercontent.com/KAKA353870/nicet/main/data/whitelist.json",
 }
 
 type domainLists struct {
@@ -69,6 +69,9 @@ type siteChecker struct {
 
 	// 最近有網頁內容被 Gemma4 放行的網域與到期時間；這些網頁載入的圖片、CSS、JS 不再逐一判斷。
 	allowedPages map[string]time.Time
+
+	// nativeAI 為 true 時由 Go 直接呼叫 Ollama；false 時沿用 main.py（測試與沒有本機 Ollama 時）。
+	nativeAI bool
 }
 
 type aiDecision struct {
@@ -267,8 +270,9 @@ func runPythonListUpdater(root string) error {
 		return errors.New("python interpreter not found")
 	}
 	execCmd := exec.CommandContext(context.Background(), python, pythonScriptArgs(prefixArgs, scriptPath)...)
-	execCmd.Env = append(replaceEnvironment(os.Environ(), "NICETOS_DATA_DIR"),
-		"NICETOS_DATA_DIR="+filepath.Join(root, "data"))
+	execCmd.Env = append(replaceEnvironment(os.Environ(), "NICETOS_DATA_DIR", "NICETOS_UPSTREAM_PROXY"),
+		"NICETOS_DATA_DIR="+filepath.Join(root, "data"),
+		"NICETOS_UPSTREAM_PROXY="+proxy.UpstreamProxyURL())
 	execCmd.Dir = root
 	output, err := execCmd.CombinedOutput()
 	if err != nil {
@@ -421,7 +425,15 @@ func (checker *siteChecker) askGemma(domain string, target string, pageContent [
 	// 限制同時執行的 Python／Gemma4 判斷數量，避免開很多分頁時一次啟動大量 Python 行程拖垮電腦。
 	aiCheckSlots <- struct{}{}
 	defer func() { <-aiCheckSlots }()
-	details, err := pythonCheckURLWithContent(checker.root, target, checker.ollamaAPI, pageContent)
+	var (
+		details decisionDetails
+		err     error
+	)
+	if checker.nativeAI {
+		details, err = nativeCheckURLWithContent(checker.ollamaAPI, target, pageContent)
+	} else {
+		details, err = pythonCheckURLWithContent(checker.root, target, checker.ollamaAPI, pageContent)
+	}
 	if err != nil {
 		if errors.Is(err, proxy.ErrUnknownDecision) {
 			reason = strings.TrimSpace(details.Reason)
@@ -677,6 +689,7 @@ func main() {
 		}
 	}()
 	checker.ollamaAPI = ollama.apiURL
+	checker.nativeAI = true
 	log.Printf("[OLLAMA] project-local model is ready at %s", ollama.apiURL)
 
 	listRefreshStop := make(chan struct{})

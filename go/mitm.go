@@ -216,7 +216,8 @@ func (authority *certificateAuthority) certificateFor(host string) (tls.Certific
 	}
 	authority.mu.Lock()
 	defer authority.mu.Unlock()
-	if certificate, ok := authority.issued[host]; ok {
+	// 快取的憑證快到期就重新簽發（NicetOS 長時間執行時，舊憑證過期會讓網站無法開啟）。
+	if certificate, ok := authority.issued[host]; ok && certificate.Leaf != nil && time.Now().Add(24*time.Hour).Before(certificate.Leaf.NotAfter) {
 		return certificate, nil
 	}
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -238,7 +239,11 @@ func (authority *certificateAuthority) certificateFor(host string) (tls.Certific
 	if err != nil {
 		return tls.Certificate{}, err
 	}
-	certificate := tls.Certificate{Certificate: [][]byte{der, authority.certificate.Certificate[0]}, PrivateKey: key}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	certificate := tls.Certificate{Certificate: [][]byte{der, authority.certificate.Certificate[0]}, PrivateKey: key, Leaf: leaf}
 	authority.issued[host] = certificate
 	return certificate, nil
 }
@@ -272,6 +277,13 @@ func knownDecision(checker URLChecker, target string) (bool, bool, string) {
 }
 
 func inspectAndWriteResponse(writer io.Writer, checker URLChecker, target string, response *http.Response) error {
+	response.Close = true
+	_, err := writeInspectedResponse(writer, checker, target, response, false)
+	return err
+}
+
+// writeInspectedResponse 檢查回應並寫給瀏覽器；回傳這條連線之後是否還能繼續處理下一個請求。
+func writeInspectedResponse(writer io.Writer, checker URLChecker, target string, response *http.Response, keepAlive bool) (bool, error) {
 	upstreamBody := response.Body
 	defer upstreamBody.Close()
 	allowed, reason, err := inspectResponse(checker, target, response)
@@ -282,9 +294,32 @@ func inspectAndWriteResponse(writer io.Writer, checker URLChecker, target string
 	}
 	if !allowed {
 		writeBlockedHTTPResponse(writer, checker, reason)
-		return nil
+		return false, nil
 	}
-	return response.Write(writer)
+	if keepAlive && !response.Close {
+		// 長度未知的回應改用 chunked 傳送，連線才能留著給下一個請求使用。
+		if response.ContentLength < 0 && !isChunked(response.TransferEncoding) && responseHasBody(response) {
+			response.TransferEncoding = []string{"chunked"}
+		}
+	} else {
+		response.Close = true
+	}
+	if err := response.Write(writer); err != nil {
+		return false, err
+	}
+	return !response.Close, nil
+}
+
+func responseHasBody(response *http.Response) bool {
+	if response.Request != nil && response.Request.Method == http.MethodHead {
+		return false
+	}
+	status := response.StatusCode
+	return status >= 200 && status != http.StatusNoContent && status != http.StatusNotModified
+}
+
+func isChunked(encodings []string) bool {
+	return len(encodings) > 0 && strings.EqualFold(encodings[0], "chunked")
 }
 
 func checkURLWithoutPage(checker URLChecker, target string) (bool, string) {
@@ -407,6 +442,9 @@ func requestHostMatchesDestination(host string, original string) (bool, error) {
 	return false, nil
 }
 
+// 閒置多久沒有新請求就關閉與瀏覽器之間的 HTTPS 連線。
+const clientIdleTimeout = 2 * time.Minute
+
 func serveInspectedTLSConnection(connection net.Conn, reader *bufio.Reader, host string, checker URLChecker, ca *certificateAuthority, dialContext func(context.Context, string, string) (net.Conn, error)) error {
 	config, err := ca.tlsConfig(host)
 	if err != nil {
@@ -418,48 +456,148 @@ func serveInspectedTLSConnection(connection net.Conn, reader *bufio.Reader, host
 	}
 	defer tlsConnection.Close()
 
-	request, err := http.ReadRequest(bufio.NewReader(tlsConnection))
-	if err != nil {
-		return err
+	// 同一條瀏覽器連線上的請求共用上游連線（keep-alive），不必每個請求都重新做 TLS 交握。
+	transport := &http.Transport{
+		DialContext:           dialContext,
+		ForceAttemptHTTP2:     false,
+		MaxIdleConnsPerHost:   4,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 60 * time.Second,
 	}
+	if dialContext == nil {
+		transport.Proxy = UpstreamProxy
+	}
+	defer transport.CloseIdleConnections()
+
+	clientReader := bufio.NewReader(tlsConnection)
+	for served := 0; ; served++ {
+		_ = tlsConnection.SetReadDeadline(time.Now().Add(clientIdleTimeout))
+		request, err := http.ReadRequest(clientReader)
+		if err != nil {
+			if served > 0 {
+				return nil // 瀏覽器關閉或閒置的 keep-alive 連線
+			}
+			return err
+		}
+		_ = tlsConnection.SetReadDeadline(time.Time{})
+		keepOpen, err := serveInspectedTLSRequest(tlsConnection, clientReader, request, host, checker, transport)
+		if err != nil || !keepOpen {
+			return err
+		}
+	}
+}
+
+// serveInspectedTLSRequest 處理 HTTPS 連線上的一個請求；回傳連線是否還能繼續使用。
+func serveInspectedTLSRequest(client net.Conn, clientReader *bufio.Reader, request *http.Request, host string, checker URLChecker, transport *http.Transport) (bool, error) {
 	requestHost := request.Host
 	if requestHost == "" {
 		requestHost = host
 	}
 	if !sameHostname(host, requestHost) {
-		writeBlockedHTTPResponse(tlsConnection, checker, "TLS SNI 與 HTTP Host 不一致，依安全規則封鎖。")
-		return nil
+		writeBlockedHTTPResponse(client, checker, "TLS SNI 與 HTTP Host 不一致，依安全規則封鎖。")
+		return false, nil
 	}
 	target := "https://" + requestHost + request.URL.RequestURI()
-	if known, allowed, reason := knownDecision(checker, target); known && !allowed {
-		writeBlockedHTTPResponse(tlsConnection, checker, reason)
-		return nil
+	known, allowed, reason := knownDecision(checker, target)
+	if known && !allowed {
+		writeBlockedHTTPResponse(client, checker, reason)
+		return false, nil
+	}
+	if !known {
+		if blocked, reason := precheckBeforeForwarding(checker, request, target); blocked {
+			writeBlockedHTTPResponse(client, checker, reason)
+			return false, nil
+		}
 	}
 
+	upgrade := isUpgradeRequest(request)
+	keepAlive := !request.Close && request.ProtoAtLeast(1, 1) && !upgrade
 	request.RequestURI = ""
 	request.URL.Scheme = "https"
 	request.URL.Host = requestHost
 	request.Header.Del("Accept-Encoding")
-	request.Close = true
-	transport := &http.Transport{
-		DialContext:       dialContext,
-		ForceAttemptHTTP2: false,
-		DisableKeepAlives: true,
-	}
+	request.Close = !keepAlive && !upgrade
 	response, err := transport.RoundTrip(request)
 	if err != nil {
 		log.Printf("[PROXY] HTTPS upstream request failed for %s: %v; retrying AI check without page content", target, err)
 		allowed, reason := checkURLWithoutPage(checker, target)
 		if !allowed {
-			writeBlockedHTTPResponse(tlsConnection, checker, reason)
-			return nil
+			writeBlockedHTTPResponse(client, checker, reason)
+			return false, nil
 		}
-		writeUpstreamFailureResponse(tlsConnection)
-		return nil
+		writeUpstreamFailureResponse(client)
+		return false, nil
 	}
-	response.Close = true
-	if err := inspectAndWriteResponse(tlsConnection, checker, target, response); err != nil {
-		return fmt.Errorf("inspect HTTPS response: %w", err)
+	if response.StatusCode == http.StatusSwitchingProtocols {
+		return false, relayUpgradedConnection(client, clientReader, response)
 	}
+	keepOpen, err := writeInspectedResponse(client, checker, target, response, keepAlive)
+	if err != nil {
+		return false, fmt.Errorf("inspect HTTPS response: %w", err)
+	}
+	return keepOpen, nil
+}
+
+func isUpgradeRequest(request *http.Request) bool {
+	for _, value := range request.Header.Values("Connection") {
+		for _, token := range strings.Split(value, ",") {
+			if strings.EqualFold(strings.TrimSpace(token), "upgrade") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// relayUpgradedConnection 轉送 WebSocket 等升級後的連線（101 Switching Protocols）。
+// 連線建立前已經做過網址檢查；升級後的資料不是網頁，不再逐筆檢查。
+func relayUpgradedConnection(client net.Conn, clientReader *bufio.Reader, response *http.Response) error {
+	upstream, ok := response.Body.(io.ReadWriteCloser)
+	if !ok {
+		_ = response.Body.Close()
+		return fmt.Errorf("upgraded upstream connection is not writable")
+	}
+	defer upstream.Close()
+	if _, err := fmt.Fprintf(client, "HTTP/1.1 %s\r\n", response.Status); err != nil {
+		return err
+	}
+	if err := response.Header.Write(client); err != nil {
+		return err
+	}
+	if _, err := io.WriteString(client, "\r\n"); err != nil {
+		return err
+	}
+	done := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(upstream, clientReader)
+		_ = upstream.Close()
+		close(done)
+	}()
+	_, _ = io.Copy(client, upstream)
+	_ = client.Close()
+	<-done
 	return nil
+}
+
+// precheckBeforeForwarding 在把請求送到尚未判斷過的網站之前先檢查網址：
+// 表單送出、上傳（POST／PUT／PATCH／DELETE）與 WebSocket 若等到回應才判斷，資料其實已經送出去了。
+func precheckBeforeForwarding(checker URLChecker, request *http.Request, target string) (bool, string) {
+	switch request.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		if !isUpgradeRequest(request) {
+			return false, ""
+		}
+	}
+	if allowedAsSubresource(checker, request) {
+		return false, ""
+	}
+	if detailed, ok := checker.(subresourceChecker); ok && detailed.AllowsSubresourceFrom(target) {
+		return false, "" // 這個網域的網頁剛被放行過
+	}
+	allowed, reason := checkURLWithoutPage(checker, target)
+	if allowed {
+		return false, ""
+	}
+	return true, reason
 }

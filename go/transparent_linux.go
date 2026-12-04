@@ -134,9 +134,16 @@ func handleHTTPConnection(connection net.Conn, reader *bufio.Reader, original st
 		return
 	}
 	target := "http://" + host + request.URL.RequestURI()
-	if known, allowed, reason := knownDecision(checker, target); known && !allowed {
+	known, allowed, reason := knownDecision(checker, target)
+	if known && !allowed {
 		writeBlockedHTTPResponse(connection, checker, reason)
 		return
+	}
+	if !known {
+		if blocked, reason := precheckBeforeForwarding(checker, request, target); blocked {
+			writeBlockedHTTPResponse(connection, checker, reason)
+			return
+		}
 	}
 
 	request.RequestURI = ""

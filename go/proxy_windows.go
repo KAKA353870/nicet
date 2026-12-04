@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 const internetSettingsKey = `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`
@@ -100,7 +101,22 @@ func configurePlatformProxy(address string) (func() error, error) {
 	notifyProxyChanged()
 	log.Println("[PROXY-WIN] Proxy settings applied")
 
+	// 使用者原本若有設定 Proxy（公司、學校、Clash 等），檢查後的流量繼續交給它。
+	if registryEnabled(original.Enable) && original.Server.Exists && !isLoopbackProxyOnPort(original.Server.Value, port) {
+		SetUpstreamProxy(original.Server.Value, original.Override.Value)
+		log.Printf("[PROXY-WIN] 檢查後的流量會經過原本的 Proxy：%s", original.Server.Value)
+	} else {
+		SetUpstreamProxy("", "")
+	}
+
+	stopWatch := make(chan struct{})
+	watchDone := make(chan struct{})
+	go watchProxySettings(currentAddress, apply, stopWatch, watchDone)
+
 	return func() error {
+		close(stopWatch)
+		<-watchDone
+		SetUpstreamProxy("", "")
 		log.Println("[PROXY-WIN] Restoring proxy settings...")
 		err := restoreProxySnapshot(original)
 		notifyProxyChanged()
@@ -112,6 +128,42 @@ func configurePlatformProxy(address string) (func() error, error) {
 		log.Println("[PROXY-WIN] Proxy settings restored")
 		return nil
 	}, nil
+}
+
+// proxyWatchInterval 是檢查系統 Proxy 是否被改掉的間隔。
+const proxyWatchInterval = 5 * time.Second
+
+// watchProxySettings 在 NicetOS 執行期間定期確認系統 Proxy 仍指向 NicetOS；
+// 若被關閉或改成其他位址（例如在「設定」裡關掉 Proxy），立刻改回來，避免過濾被輕易繞過。
+func watchProxySettings(currentAddress string, apply func() error, stop <-chan struct{}, done chan<- struct{}) {
+	defer close(done)
+	ticker := time.NewTicker(proxyWatchInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+		}
+		snapshot, err := readProxySnapshot()
+		if err != nil {
+			continue
+		}
+		if proxySnapshotPointsTo(snapshot, currentAddress) {
+			continue
+		}
+		log.Printf("[PROXY-WIN] 系統 Proxy 被修改（啟用=%q 位址=%q），重新套用 NicetOS 設定", snapshot.Enable.Value, snapshot.Server.Value)
+		if err := apply(); err != nil {
+			log.Printf("[PROXY-WIN] 重新套用 Proxy 失敗：%v", err)
+			continue
+		}
+		notifyProxyChanged()
+	}
+}
+
+func proxySnapshotPointsTo(snapshot proxySnapshot, currentAddress string) bool {
+	return registryEnabled(snapshot.Enable) && snapshot.Server.Exists &&
+		strings.EqualFold(strings.TrimSpace(snapshot.Server.Value), currentAddress)
 }
 
 func proxyBackupPath() (string, error) {
@@ -269,7 +321,7 @@ func readRegistryValue(name string) (registryValue, error) {
 	for _, line := range strings.Split(string(output), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) >= 2 && strings.EqualFold(fields[0], name) && strings.HasPrefix(fields[1], "REG_") {
-			value := strings.Join(fields[2:], " ")
+			value := registryLineValue(line, fields[1])
 			if fields[1] == "REG_DWORD" {
 				// reg.exe 會顯示成 0x1 這種十六進位格式，轉成十進位方便比對與還原。
 				if number, parseErr := strconv.ParseInt(value, 0, 64); parseErr == nil {
@@ -280,6 +332,19 @@ func readRegistryValue(name string) (registryValue, error) {
 		}
 	}
 	return registryValue{}, nil
+}
+
+// registryLineValue 取出 reg.exe query 輸出中類型欄位之後的原始值。
+// 不能用 strings.Fields 再接回去，否則值裡連續的空白會被壓成一個，還原時就和原本不同。
+func registryLineValue(line string, valueType string) string {
+	line = strings.TrimRight(line, "\r")
+	index := strings.Index(line, valueType)
+	if index < 0 {
+		return ""
+	}
+	rest := line[index+len(valueType):]
+	// reg.exe 用 4 個空白分隔欄位。
+	return strings.TrimPrefix(rest, "    ")
 }
 
 func restoreRegistryValue(name string, value registryValue, valueType string) error {

@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 type fakeSubresourceChecker struct {
@@ -46,5 +47,30 @@ func TestAllowedAsSubresource(t *testing.T) {
 		if got := allowedAsSubresource(checker, testCase.request); got != testCase.expected {
 			t.Errorf("%s: expected %v, got %v", testCase.name, testCase.expected, got)
 		}
+	}
+}
+
+func TestCertificateCacheReissuesExpiringCertificates(t *testing.T) {
+	authority, err := newEphemeralCertificateAuthority()
+	if err != nil {
+		t.Fatalf("create CA: %v", err)
+	}
+	defer authority.close()
+	first, err := authority.certificateFor("example.com:443")
+	if err != nil || first.Leaf == nil {
+		t.Fatalf("issue certificate: %v", err)
+	}
+	again, _ := authority.certificateFor("example.com")
+	if again.Leaf.SerialNumber.Cmp(first.Leaf.SerialNumber) != 0 {
+		t.Fatal("expected a valid cached certificate to be reused")
+	}
+	expiring := first
+	leafCopy := *first.Leaf
+	leafCopy.NotAfter = time.Now().Add(time.Hour)
+	expiring.Leaf = &leafCopy
+	authority.issued["example.com"] = expiring
+	renewed, _ := authority.certificateFor("example.com")
+	if renewed.Leaf.SerialNumber.Cmp(first.Leaf.SerialNumber) == 0 {
+		t.Fatal("expected an expiring certificate to be reissued")
 	}
 }

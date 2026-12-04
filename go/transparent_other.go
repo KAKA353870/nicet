@@ -176,9 +176,10 @@ func serveBlockedPage(response http.ResponseWriter, checker URLChecker, reason s
 	_, _ = response.Write(body)
 }
 
-// upstreamTransport 轉送一般 HTTP 請求；不讀系統 Proxy，避免繞回 NicetOS 自己。
+// upstreamTransport 轉送一般 HTTP 請求；不讀系統 Proxy（避免繞回 NicetOS 自己），
+// 改用 NicetOS 啟動前使用者原本的 Proxy（若有）。
 var upstreamTransport = &http.Transport{
-	Proxy:                 nil,
+	Proxy:                 UpstreamProxy,
 	DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 	MaxIdleConns:          100,
 	IdleConnTimeout:       90 * time.Second,
@@ -250,9 +251,16 @@ func handleInspectedHTTP(response http.ResponseWriter, request *http.Request, ch
 		serveBlockedPage(response, checker, "HTTP request target 與 Host 不一致，依安全規則封鎖。")
 		return
 	}
-	if known, allowed, reason := knownDecision(checker, target); known && !allowed {
+	known, allowed, reason := knownDecision(checker, target)
+	if known && !allowed {
 		serveBlockedPage(response, checker, reason)
 		return
+	}
+	if !known {
+		if blocked, reason := precheckBeforeForwarding(checker, request, target); blocked {
+			serveBlockedPage(response, checker, reason)
+			return
+		}
 	}
 	outgoing := request.Clone(request.Context())
 	outgoing.RequestURI = ""
@@ -270,10 +278,11 @@ func handleInspectedHTTP(response http.ResponseWriter, request *http.Request, ch
 		return
 	}
 	defer upstream.Body.Close()
-	allowed, reason, err := inspectResponse(checker, target, upstream)
+	allowed, reason, err = inspectResponse(checker, target, upstream)
 	if err != nil {
+		// 與 HTTPS 一致：內容檢查失敗時顯示封鎖頁，而不是一般的錯誤訊息。
 		log.Printf("[PROXY] failed to inspect %s: %v", target, err)
-		http.Error(response, "upstream response inspection failed", http.StatusBadGateway)
+		serveBlockedPage(response, checker, "NicetOS 無法完成網頁內容檢查，依安全規則封鎖。")
 		return
 	}
 	if !allowed {

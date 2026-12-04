@@ -23,6 +23,11 @@ const (
 	ollamaBundleTag              = "nicetos-ollama-v0.40.13"
 	ollamaBundleVersion          = "ollama-v0.40.13"
 	ollamaBundleManifest         = "ollama-bundle-manifest.json"
+	// 套件來源（原作者的公開 Release）。清單檔和分卷都放在同一個 Release，
+	// 能換掉檔案的人也能一起換掉清單裡的雜湊值，所以完整封裝檔的大小與 SHA-256 固定寫在程式裡。
+	ollamaBundleBaseURL      = "https://github.com/ElvisTang0823/NicetOS/releases/download"
+	pinnedOllamaArchiveSize  = int64(6878172953)
+	pinnedOllamaArchiveSHA   = "64d868942d8f22e39cb6211160dd238f5ee9a308db1940a86632f54f09ac4ffb"
 	maxBundleBytes               = int64(16 << 30)
 	maxConcurrentBundleDownloads = 4
 )
@@ -173,8 +178,7 @@ func installOllamaBundle(installDir string) error {
 		return fmt.Errorf("read installed Ollama version: %w", err)
 	}
 
-	manifestURL := fmt.Sprintf("https://github.com/ElvisTang0823/NicetOS/releases/download/%s/%s",
-		ollamaBundleTag, ollamaBundleManifest)
+	manifestURL := fmt.Sprintf("%s/%s/%s", ollamaBundleBaseURL, ollamaBundleTag, ollamaBundleManifest)
 	log.Printf("[INSTALL] Downloading Ollama runtime and model from GitHub Release %s. This is several gigabytes.", ollamaBundleTag)
 	metadata, err := downloadBundleMetadata(manifestURL)
 	if err != nil {
@@ -184,6 +188,9 @@ func installOllamaBundle(installDir string) error {
 		return fmt.Errorf("unexpected bundle version/tag %q/%q", metadata.Version, metadata.ReleaseTag)
 	}
 	if err := validateBundleMetadata(metadata); err != nil {
+		return err
+	}
+	if err := checkPinnedBundle(metadata); err != nil {
 		return err
 	}
 
@@ -243,6 +250,15 @@ func downloadBundleMetadata(manifestURL string) (ollamaBundleMetadata, error) {
 		return ollamaBundleMetadata{}, fmt.Errorf("decode release manifest: %w", err)
 	}
 	return metadata, nil
+}
+
+// checkPinnedBundle 確認 Release 清單描述的就是這版程式驗證過的 Ollama 套件。
+// 下載完成後會再用清單裡的 SHA-256 核對整個封裝檔，因此清單一致就代表檔案一致。
+func checkPinnedBundle(metadata ollamaBundleMetadata) error {
+	if metadata.ArchiveSize != pinnedOllamaArchiveSize || !strings.EqualFold(metadata.ArchiveSHA, pinnedOllamaArchiveSHA) {
+		return fmt.Errorf("Ollama 套件與此版 NicetOS 驗證過的版本不同（SHA-256 %s），為安全起見停止安裝", metadata.ArchiveSHA)
+	}
+	return nil
 }
 
 func validateBundleMetadata(metadata ollamaBundleMetadata) error {

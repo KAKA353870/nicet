@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -224,5 +225,16 @@ func TestReplaceOllamaDirectoriesRollsBackOnFailure(t *testing.T) {
 	}
 	if string(model) != "preserve" {
 		t.Fatalf("existing model changed after rollback: got %q", model)
+	}
+}
+
+func TestCheckPinnedBundle(t *testing.T) {
+	metadata := ollamaBundleMetadata{ArchiveSize: pinnedOllamaArchiveSize, ArchiveSHA: strings.ToUpper(pinnedOllamaArchiveSHA)}
+	if err := checkPinnedBundle(metadata); err != nil {
+		t.Fatalf("pinned bundle rejected: %v", err)
+	}
+	metadata.ArchiveSHA = hex.EncodeToString(make([]byte, sha256.Size))
+	if err := checkPinnedBundle(metadata); err == nil {
+		t.Fatal("expected a bundle with a different hash to be rejected")
 	}
 }
