@@ -34,6 +34,39 @@ type knownURLChecker interface {
 	CheckKnown(string) (bool, bool, string)
 }
 
+// subresourceChecker 回報某個網頁（Referer）最近是否已被放行。
+type subresourceChecker interface {
+	AllowsSubresourceFrom(referer string) bool
+}
+
+// isSubresourceRequest 依瀏覽器送出的 Sec-Fetch-Dest 判斷是否為網頁內的資源
+// （圖片、CSS、JS、字型、fetch 等）。直接開啟的頁面、iframe 與沒有這個標頭的程式都不算。
+func isSubresourceRequest(request *http.Request) bool {
+	if request == nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(request.Header.Get("Sec-Fetch-Dest"))) {
+	case "", "document", "iframe", "frame", "embed", "object":
+		return false
+	}
+	return true
+}
+
+// allowedAsSubresource：網頁本身已被放行時，它載入的資源沿用同一個判斷。
+// 一個網頁通常會從十幾個 CDN／統計網域載入資源，若每個網域都等 Gemma4 判斷，網頁會非常慢。
+// 黑名單仍然優先生效（呼叫端會先檢查名單）。
+func allowedAsSubresource(checker URLChecker, request *http.Request) bool {
+	if !isSubresourceRequest(request) {
+		return false
+	}
+	referer := strings.TrimSpace(request.Header.Get("Referer"))
+	if referer == "" {
+		return false
+	}
+	detailed, ok := checker.(subresourceChecker)
+	return ok && detailed.AllowsSubresourceFrom(referer)
+}
+
 // certificateAuthority signs certificates for the local HTTPS filtering page.
 type certificateAuthority struct {
 	certificate tls.Certificate
@@ -274,6 +307,10 @@ func writeUpstreamFailureResponse(writer io.Writer) {
 
 func inspectResponse(checker URLChecker, target string, response *http.Response) (bool, string, error) {
 	known, allowed, reason := knownDecision(checker, target)
+	if !known && allowedAsSubresource(checker, response.Request) {
+		// 已放行網頁所載入的圖片、CSS、JS 等資源，沿用該網頁的判斷，不再逐一呼叫 Gemma4。
+		return true, "", nil
+	}
 	if !known {
 		pageContent, err := readPageContentForInspection(response)
 		if err != nil {

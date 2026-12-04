@@ -34,6 +34,20 @@ HASH_CAPACITY = 142867
 OLLAMA_API = os.environ.get("NICETOS_OLLAMA_API", "").rstrip("/") + "/api/chat"
 MODEL_NAME = "gemma4-child-safety"
 CACHE_TTL_SECONDS = 300
+# 回答只需要短短的 JSON；限制輸出長度，避免模型寫長篇說明拖慢判斷。
+MAX_OUTPUT_TOKENS = 200
+# -1 = 模型常駐記憶體，不會閒置一段時間後被卸載（與 ollama_runtime.go 的設定一致）。
+OLLAMA_KEEP_ALIVE = -1
+DECISION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "decision": {"type": "string", "enum": ["ALLOW", "BLOCK"]},
+        "category": {"type": "string"},
+        "confidence": {"type": "number"},
+        "reason": {"type": "string"},
+    },
+    "required": ["decision", "category", "confidence", "reason"],
+}
 URL_CACHE = {}
 RETRY_QUEUE = set()
 
@@ -253,14 +267,25 @@ Untrusted webpage data:
             {"role": "user", "content": user_prompt},
         ],
         "stream": False,
+        # 加速：關閉「思考」模式，並用 JSON 結構限制輸出，只產生判斷所需的短答案。
+        "think": False,
+        "format": DECISION_SCHEMA,
         "options": {
             "temperature": 0.0,
+            "num_predict": MAX_OUTPUT_TOKENS,
         },
-        "keep_alive": "1h",
+        # 模型一直留在記憶體裡，避免閒置後重新載入（載入一次可能要數十秒）。
+        "keep_alive": OLLAMA_KEEP_ALIVE,
     }
 
     try:
         response = HTTP_SESSION.post(OLLAMA_API, json=payload, timeout=330)
+        if response.status_code == 400:
+            # 較舊的 Ollama 或不支援思考模式的模型可能拒絕 think／format，改用原本的請求方式重試。
+            print(f"Ollama rejected fast options ({response.text[:200]}); retrying without them.", file=sys.stderr)
+            payload.pop("think", None)
+            payload.pop("format", None)
+            response = HTTP_SESSION.post(OLLAMA_API, json=payload, timeout=330)
         response.raise_for_status()
         result = response.json()
 

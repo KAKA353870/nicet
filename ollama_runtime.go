@@ -224,7 +224,8 @@ func (runtime *bundledOllama) checkModelInference() error {
 			{"role": "user", "content": "Reply with OK only."},
 		},
 		"stream":     false,
-		"keep_alive": "1h",
+		// -1：模型常駐記憶體。原本 1 小時沒用就卸載，之後第一個網頁要等模型重新載入。
+		"keep_alive": -1,
 		"options":    map[string]int{"num_predict": 4},
 	}
 	body, err := json.Marshal(payload)

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/md5"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -67,6 +66,9 @@ type siteChecker struct {
 	aiMu       sync.Mutex
 	aiCache    map[string]aiDecision
 	aiInflight map[string]*aiCall
+
+	// 最近有網頁內容被 Gemma4 放行的網域與到期時間；這些網頁載入的圖片、CSS、JS 不再逐一判斷。
+	allowedPages map[string]time.Time
 }
 
 type aiDecision struct {
@@ -340,7 +342,9 @@ func (checker *siteChecker) checkWithContent(target string, pageContent []byte) 
 func (checker *siteChecker) aiCheck(domain string, target string, pageContent []byte) (bool, string) {
 	cacheKey := domain
 	if len(pageContent) > 0 {
-		cacheKey = fmt.Sprintf("%s:%s:%x", domain, target, sha256.Sum256(pageContent))
+		// 依完整網址（含查詢參數）快取，不再把頁面內容算進去：
+		// 動態網頁每次載入內容都不同，若用內容雜湊當鍵幾乎不會命中，每次都得重新等 Gemma4。
+		cacheKey = "page:" + target
 	}
 	checker.aiMu.Lock()
 	if checker.aiCache == nil {
@@ -376,11 +380,40 @@ func (checker *siteChecker) aiCheck(domain string, target string, pageContent []
 	}
 	checker.aiCache[cacheKey] = aiDecision{allowed: allowed, reason: reason, expires: now.Add(ttl)}
 	delete(checker.aiInflight, cacheKey)
+	if checker.allowedPages == nil {
+		checker.allowedPages = map[string]time.Time{}
+	}
+	for key, expires := range checker.allowedPages {
+		if now.After(expires) {
+			delete(checker.allowedPages, key)
+		}
+	}
+	if allowed && definite && len(pageContent) > 0 {
+		checker.allowedPages[domain] = now.Add(aiDecisionTTL)
+	} else if !allowed && len(pageContent) > 0 {
+		// 同網域有網頁被擋時，不再讓它的資源沿用先前的放行判斷。
+		delete(checker.allowedPages, domain)
+	}
 	checker.aiMu.Unlock()
 
 	call.allowed, call.reason = allowed, reason
 	close(call.done)
 	return allowed, reason
+}
+
+// AllowsSubresourceFrom 回報 referer 指向的網頁是否已被放行（白名單，或最近 Gemma4 依網頁內容放行）。
+func (checker *siteChecker) AllowsSubresourceFrom(referer string) bool {
+	if known, allowed, _ := checker.CheckKnown(referer); known {
+		return allowed
+	}
+	domain := extractDomain(referer)
+	if domain == "" {
+		return false
+	}
+	checker.aiMu.Lock()
+	defer checker.aiMu.Unlock()
+	expires, ok := checker.allowedPages[domain]
+	return ok && time.Now().Before(expires)
 }
 
 func (checker *siteChecker) askGemma(domain string, target string, pageContent []byte) (allowed bool, reason string, definite bool) {
