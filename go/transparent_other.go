@@ -265,6 +265,7 @@ func handleInspectedHTTP(response http.ResponseWriter, request *http.Request, ch
 	outgoing := request.Clone(request.Context())
 	outgoing.RequestURI = ""
 	outgoing.Header.Del("Accept-Encoding")
+	applySafetyHeaders(outgoing, outgoing.URL.Host)
 	removeHopByHopHeaders(outgoing.Header)
 	upstream, err := upstreamTransport.RoundTrip(outgoing)
 	if err != nil {

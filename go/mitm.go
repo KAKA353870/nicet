@@ -342,6 +342,12 @@ func writeUpstreamFailureResponse(writer io.Writer) {
 
 func inspectResponse(checker URLChecker, target string, response *http.Response) (bool, string, error) {
 	known, allowed, reason := knownDecision(checker, target)
+	if !known {
+		// YouTube 站內換影片不會重新載入網頁，所以每部影片開始播放時都要另外判斷。
+		if handled, videoAllowed, videoReason, err := youtubeVideoDecision(checker, target, response); handled {
+			return videoAllowed, videoReason, err
+		}
+	}
 	if !known && allowedAsSubresource(checker, response.Request) {
 		// 已放行網頁所載入的圖片、CSS、JS 等資源，沿用該網頁的判斷，不再逐一呼叫 Gemma4。
 		return true, "", nil
@@ -517,6 +523,7 @@ func serveInspectedTLSRequest(client net.Conn, clientReader *bufio.Reader, reque
 	request.URL.Scheme = "https"
 	request.URL.Host = requestHost
 	request.Header.Del("Accept-Encoding")
+	applySafetyHeaders(request, requestHost)
 	request.Close = !keepAlive && !upgrade
 	response, err := transport.RoundTrip(request)
 	if err != nil {

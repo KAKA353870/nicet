@@ -150,6 +150,7 @@ func handleHTTPConnection(connection net.Conn, reader *bufio.Reader, original st
 	request.URL.Scheme = "http"
 	request.URL.Host = host
 	request.Header.Del("Accept-Encoding")
+	applySafetyHeaders(request, host)
 	request.Close = true
 	transport := &http.Transport{DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
 		return net.DialTimeout("tcp", original, 10*time.Second)

@@ -53,3 +53,20 @@ func TestSubresourcesFollowAllowedPage(t *testing.T) {
 		t.Fatal("expected a blocked page to withdraw the domain's subresource allowance")
 	}
 }
+
+func TestBlockedVideoDoesNotWithdrawSiteAllowance(t *testing.T) {
+	checker := newSiteChecker(writeDecisionScript(t))
+	if allowed, _, _ := checker.CheckWithContent("https://www.youtube.com/", "text/html", []byte("<p>safe</p>")); !allowed {
+		t.Fatal("expected the YouTube home page to be allowed")
+	}
+	if allowed, _, _ := checker.CheckVideo("https://www.youtube.com/watch?v=gta6", []byte("<p>violent</p>")); allowed {
+		t.Fatal("expected the video to be blocked")
+	}
+	if !checker.AllowsSubresourceFrom("https://www.youtube.com/") {
+		t.Fatal("a blocked video must not break the rest of the site")
+	}
+	// 同一部影片再次播放直接用快取（腳本對這個內容會回 ALLOW，若重新判斷就會放行）。
+	if allowed, _, _ := checker.CheckVideo("https://www.youtube.com/watch?v=gta6", []byte("<p>safe now</p>")); allowed {
+		t.Fatal("expected the cached BLOCK for the same video")
+	}
+}

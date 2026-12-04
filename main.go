@@ -339,11 +339,26 @@ func (checker *siteChecker) checkWithContent(target string, pageContent []byte) 
 	if domain == "" {
 		return false, "NicetOS 無法解析此網址，依安全規則封鎖。", nil
 	}
-	allowed, reason := checker.aiCheck(domain, target, pageContent)
+	allowed, reason := checker.aiCheck(domain, target, pageContent, true)
 	return allowed, reason, nil
 }
 
-func (checker *siteChecker) aiCheck(domain string, target string, pageContent []byte) (bool, string) {
+// CheckVideo 判斷單一影片（例如 YouTube 站內切換的影片）。
+// 結果依影片網址快取；影片被擋不會影響同網站圖片、腳本等資源的放行判斷。
+func (checker *siteChecker) CheckVideo(target string, page []byte) (bool, string, error) {
+	if known, allowed, reason := checker.CheckKnown(target); known && !allowed {
+		return false, reason, nil
+	}
+	domain := extractDomain(target)
+	if domain == "" {
+		return false, "NicetOS 無法解析此網址，依安全規則封鎖。", nil
+	}
+	allowed, reason := checker.aiCheck(domain, target, page, false)
+	return allowed, reason, nil
+}
+
+// aiCheck 呼叫 Gemma4 並快取結果；trackPage 為 true 時，網頁的判斷也決定它載入的資源是否沿用放行。
+func (checker *siteChecker) aiCheck(domain string, target string, pageContent []byte, trackPage bool) (bool, string) {
 	cacheKey := domain
 	if len(pageContent) > 0 {
 		// 依完整網址（含查詢參數）快取，不再把頁面內容算進去：
@@ -392,9 +407,11 @@ func (checker *siteChecker) aiCheck(domain string, target string, pageContent []
 			delete(checker.allowedPages, key)
 		}
 	}
-	if allowed && definite && len(pageContent) > 0 {
+	if !trackPage || len(pageContent) == 0 {
+		// 影片判斷與只看網址的判斷不影響資源放行。
+	} else if allowed && definite {
 		checker.allowedPages[domain] = now.Add(aiDecisionTTL)
-	} else if !allowed && len(pageContent) > 0 {
+	} else if !allowed {
 		// 同網域有網頁被擋時，不再讓它的資源沿用先前的放行判斷。
 		delete(checker.allowedPages, domain)
 	}
