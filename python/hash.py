@@ -1,6 +1,27 @@
 import json
 import hashlib
 import os
+from urllib.parse import urlparse
+
+
+def normalize_domain(value: str) -> str:
+    """與 main.py 的 extract_domain 相同的規則，名單項目必須用這個形式儲存"""
+    value = value.strip()
+    if not value:
+        return ""
+    if "://" not in value:
+        value = "http://" + value
+    hostname = urlparse(value).hostname
+    if not hostname:
+        return ""
+    hostname = hostname.rstrip(".")
+    try:
+        hostname = hostname.encode("idna").decode("ascii")
+    except UnicodeError:
+        return ""
+    if hostname.startswith("www."):
+        hostname = hostname[4:]
+    return hostname
 
 def get_stable_hash(text: str, capacity: int) -> int:
     """使用 MD5 計算固定不變的雜湊索引"""
@@ -29,7 +50,10 @@ def add_to_hash_json(input_text: str, category: str, capacity: int = 142867, dat
             hash_map = {}
 
     # 2. 解析輸入的字串並計算 Hash
-    words = set(input_text.split())
+    # 先轉成比對用的網域（去掉協定與路徑、轉小寫、中文網域轉 punycode），
+    # 否則像 "https://x.com/" 或 "喵.tw" 這種寫法存進去後永遠比對不到。
+    words = {normalize_domain(word) for word in input_text.split()}
+    words.discard("")
     for word in words:
         index = get_stable_hash(word, capacity)
         

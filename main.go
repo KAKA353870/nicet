@@ -14,7 +14,6 @@ import (
 	"math/big"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -82,6 +81,11 @@ type aiCall struct {
 	allowed bool
 	reason  string
 }
+
+// 同時最多執行幾個 Python／Gemma4 判斷；本機模型一次也只能有效處理少量請求。
+const maxConcurrentAIChecks = 2
+
+var aiCheckSlots = make(chan struct{}, maxConcurrentAIChecks)
 
 const (
 	aiDecisionTTL = 10 * time.Minute // Gemma4 有明確結果時保留 10 分鐘
@@ -302,13 +306,16 @@ func (checker *siteChecker) CheckKnown(target string) (bool, bool, string) {
 		log.Printf("[CHECK] domain lists are unavailable for %s; blocking", domain)
 		return true, false, "安全名單尚未載入，依安全規則封鎖。"
 	}
-	key := domainHashKey(domain)
-	for _, blocked := range lists.blacklist[key] {
-		if blocked == domain {
-			log.Printf("[網址判斷] %s 命中本機黑名單；未呼叫 Gemma4", domain)
-			return true, false, fmt.Sprintf("分類：黑名單\n判斷依據：%s 命中 NicetOS 黑名單。", domain)
+	// 黑名單也套用到子網域（擋 threads.com 也要擋 m.threads.com）；白名單只放行完全相同的網域。
+	for _, candidate := range domainCandidates(domain) {
+		for _, blocked := range lists.blacklist[domainHashKey(candidate)] {
+			if blocked == candidate {
+				log.Printf("[網址判斷] %s 命中本機黑名單（%s）；未呼叫 Gemma4", domain, candidate)
+				return true, false, fmt.Sprintf("分類：黑名單\n判斷依據：%s 命中 NicetOS 黑名單。", domain)
+			}
 		}
 	}
+	key := domainHashKey(domain)
 	for _, allowed := range lists.whitelist[key] {
 		if allowed == domain {
 			log.Printf("[網址判斷] %s 命中本機白名單；未呼叫 Gemma4", domain)
@@ -378,6 +385,9 @@ func (checker *siteChecker) aiCheck(domain string, target string, pageContent []
 
 func (checker *siteChecker) askGemma(domain string, target string, pageContent []byte) (allowed bool, reason string, definite bool) {
 	log.Printf("[網址判斷] %s 未命中本機名單；正在呼叫 Gemma4", domain)
+	// 限制同時執行的 Python／Gemma4 判斷數量，避免開很多分頁時一次啟動大量 Python 行程拖垮電腦。
+	aiCheckSlots <- struct{}{}
+	defer func() { <-aiCheckSlots }()
 	details, err := pythonCheckURLWithContent(checker.root, target, checker.ollamaAPI, pageContent)
 	if err != nil {
 		if errors.Is(err, proxy.ErrUnknownDecision) {
@@ -407,18 +417,7 @@ func (checker *siteChecker) askGemma(domain string, target string, pageContent [
 }
 
 func extractDomain(target string) string {
-	if !strings.Contains(target, "://") {
-		target = "http://" + target
-	}
-	parsed, err := url.Parse(target)
-	if err != nil {
-		return ""
-	}
-	domain := strings.TrimSuffix(parsed.Hostname(), ".")
-	if strings.HasPrefix(domain, "www.") {
-		domain = domain[4:]
-	}
-	return domain
+	return normalizeDomain(target)
 }
 
 func domainHashKey(domain string) string {
@@ -461,7 +460,35 @@ func loadHashMap(path string) (map[string][]string, error) {
 		}
 		result[key] = entries
 	}
-	return result, nil
+	return normalizeHashMap(result), nil
+}
+
+// normalizeHashMap 把名單項目統一成比對用的網域形式並重新計算雜湊索引。
+// 名單檔裡可能寫成完整網址（https://x.com/）、大寫或中文網域，
+// 若不正規化，雜湊索引和字串都對不上，該項目就永遠不會生效。
+func normalizeHashMap(entries map[string][]string) map[string][]string {
+	result := make(map[string][]string, len(entries))
+	for _, values := range entries {
+		for _, value := range values {
+			domain := normalizeDomain(value)
+			if domain == "" {
+				log.Printf("[LISTS] 略過無法解析的名單項目 %q", value)
+				continue
+			}
+			key := domainHashKey(domain)
+			duplicate := false
+			for _, existing := range result[key] {
+				if existing == domain {
+					duplicate = true
+					break
+				}
+			}
+			if !duplicate {
+				result[key] = append(result[key], domain)
+			}
+		}
+	}
+	return result
 }
 
 func (checker *siteChecker) startListRefresh(stop <-chan struct{}) {
@@ -536,7 +563,7 @@ func parseHashMap(contents []byte) (map[string][]string, error) {
 		}
 		result[key] = entries
 	}
-	return result, nil
+	return normalizeHashMap(result), nil
 }
 
 func writeHashMap(path string, entries map[string][]string) error {

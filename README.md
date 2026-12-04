@@ -1,5 +1,7 @@
 # NicetOS
 > A child-safe operating system based on Ubuntu LTS.
+
+> 本專案修改自 [ElvisTang0823/NicetOS](https://github.com/ElvisTang0823/NicetOS)，原始著作權屬於原作者。
 # 法律聲明：
 1. ​免責聲明與權利邊界
 ​「本系統旨在協助過濾不當網路內容，但受限於技術與網路動態變化，無法保證 100% 的攔截效果。建議家長仍應保持對兒少網路行為的適當陪伴與監督。」

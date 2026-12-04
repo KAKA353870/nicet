@@ -71,14 +71,40 @@ def load_hash_map(filepath: str) -> dict[str, list[str]]:
     with open(filepath, 'r', encoding='utf-8') as file:
         data = json.load(file)
 
+    # 名單項目可能寫成完整網址（https://x.com/）、大寫或中文網域；
+    # 統一轉成比對用的網域並重新計算雜湊索引，否則該項目永遠比對不到。
     normalized = {}
-    for key, value in data.items():
-        normalized[str(key)] = value if isinstance(value, list) else [value]
+    for value in data.values():
+        for entry in (value if isinstance(value, list) else [value]):
+            domain = extract_domain(str(entry))
+            if not domain:
+                continue
+            bucket = normalized.setdefault(str(get_stable_hash(domain, HASH_CAPACITY)), [])
+            if domain not in bucket:
+                bucket.append(domain)
     return normalized
 
 
 def domain_in_bucket(bucket: list[str], domain: str) -> bool:
     return domain in bucket
+
+
+def domain_candidates(domain: str) -> list[str]:
+    """網域本身與所有上層網域（不含頂級網域），例如 m.threads.com → [m.threads.com, threads.com]"""
+    candidates = [domain]
+    parts = domain.split('.')
+    for index in range(1, len(parts) - 1):
+        candidates.append('.'.join(parts[index:]))
+    return candidates
+
+
+def in_blacklist(domain: str) -> bool:
+    # 黑名單也套用到子網域；白名單只放行完全相同的網域。
+    for candidate in domain_candidates(domain):
+        key = str(get_stable_hash(candidate, HASH_CAPACITY))
+        if key in blacklist and domain_in_bucket(blacklist[key], candidate):
+            return True
+    return False
 
 
 # ===========================
@@ -287,7 +313,7 @@ def check_url_with_details(input_link, page_html=None):
         set_cached_decision(input_link, 0, details)
         return details
 
-    if hash_key in blacklist and domain_in_bucket(blacklist[hash_key], domain):
+    if in_blacklist(domain):
         details = result("BLOCK", "黑名單", 1.0, f"{domain} 命中本機黑名單。", "NicetOS 黑名單")
         set_cached_decision(input_link, False, details)
         return details

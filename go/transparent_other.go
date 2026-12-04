@@ -39,6 +39,10 @@ func StartTransparentProxy(address string, checker URLChecker) (*TransparentProx
 	}
 	proxy := &TransparentProxy{listener: listener, done: make(chan struct{}), restore: restore, trustRestore: trustRestore, ca: ca}
 	proxy.server = &http.Server{Handler: http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		if targetsProxyItself(request, listener.Addr()) {
+			http.Error(response, "NicetOS does not forward requests to itself", http.StatusLoopDetected)
+			return
+		}
 		handleProxyRequest(response, request, checker, ca)
 	})}
 	go func() { _ = proxy.server.Serve(listener) }()
@@ -56,6 +60,27 @@ func isLoopbackHost(hostport string) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+// targetsProxyItself 判斷請求是否指向 NicetOS 自己的監聽位址；
+// 這種請求若照常轉送，會一直繞回代理本身，直到耗盡連線。
+func targetsProxyItself(request *http.Request, listenAddress net.Addr) bool {
+	host := request.Host
+	if request.Method != http.MethodConnect && request.URL != nil && request.URL.Host != "" {
+		host = request.URL.Host
+	}
+	if !isLoopbackHost(host) {
+		return false
+	}
+	_, port, err := net.SplitHostPort(host)
+	if err != nil {
+		if request.Method == http.MethodConnect {
+			return false
+		}
+		port = "80"
+	}
+	_, listenPort, err := net.SplitHostPort(listenAddress.String())
+	return err == nil && port == listenPort
 }
 
 func (proxy *TransparentProxy) Serve() error {

@@ -59,9 +59,10 @@ func configurePlatformProxy(address string) (func() error, error) {
 		if err != nil {
 			return nil, err
 		}
-		// 目前設定已經指向本機代理（例如上次當掉又沒有備份檔），
+		// 目前設定已經指向 NicetOS 自己的位址（例如上次當掉又沒有備份檔），
 		// 那就不是使用者原本的設定，結束時改成關閉 Proxy。
-		if registryEnabled(original.Enable) && original.Server.Exists && isLoopbackProxy(original.Server.Value) {
+		// 只比對 NicetOS 自己的連接埠：使用者原本若在用 Clash、v2ray 等其他本機代理，必須原樣還原。
+		if registryEnabled(original.Enable) && original.Server.Exists && isLoopbackProxyOnPort(original.Server.Value, port) {
 			log.Printf("[PROXY-WIN] 偵測到遺留的本機代理設定 %s，結束時會關閉系統 Proxy", original.Server.Value)
 			original = proxySnapshot{
 				Enable:   registryValue{Value: "0", Exists: true},
@@ -188,17 +189,18 @@ func registryEnabled(value registryValue) bool {
 	return err == nil && number != 0
 }
 
-func isLoopbackProxy(server string) bool {
+// isLoopbackProxyOnPort 判斷 ProxyServer 設定是否指向本機的指定連接埠（也就是 NicetOS 自己）。
+func isLoopbackProxyOnPort(server string, port string) bool {
 	for _, part := range strings.Split(server, ";") {
 		if _, after, found := strings.Cut(part, "="); found {
 			part = after
 		}
 		part = strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(part), "http://"), "https://")
-		host, _, err := net.SplitHostPort(part)
-		if err != nil {
-			host = part
+		host, partPort, err := net.SplitHostPort(part)
+		if err != nil || partPort != port {
+			continue
 		}
-		if host == "localhost" {
+		if strings.EqualFold(host, "localhost") {
 			return true
 		}
 		if ip := net.ParseIP(strings.Trim(host, "[]")); ip != nil && ip.IsLoopback() {
